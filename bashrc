@@ -453,6 +453,20 @@ rhtfx() {
     fx "$@"
 }
 
+# Work around netbird + tailscale + SSO bullshit
+rhtunfucksso() {
+    sudo tailscale down
+    sudo resolvectl revert tailscale0 && sudo resolvectl revert wt0
+    sudo resolvectl flush-caches
+    sudo netbird down && sudo netbird up --disable-dns=False
+}
+
+rhtrefucksso() {
+    sudo tailscale up
+    sudo netbird down && sudo netbird up --disable-dns
+    sudo systemctl restart netbird-split-dns.service
+}
+
 cleancontainers() {
     # Clean exited containers
     for container in $(cruntime ps -a | awk '/Exited/{ print $1}')
