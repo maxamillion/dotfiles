@@ -456,6 +456,7 @@ rhtfx() {
 # Work around netbird + tailscale + SSO bullshit
 rhtunfucksso() {
     sudo tailscale down
+    sudo systemctl disable --now netbird-split-dns.service
     sudo resolvectl revert tailscale0 && sudo resolvectl revert wt0
     sudo resolvectl flush-caches
     sudo netbird down && sudo netbird up --disable-dns=False
@@ -464,7 +465,7 @@ rhtunfucksso() {
 rhtrefucksso() {
     sudo tailscale up
     sudo netbird down && sudo netbird up --disable-dns
-    sudo systemctl restart netbird-split-dns.service
+    sudo systemctl enable --now netbird-split-dns.service
 }
 
 cleancontainers() {
