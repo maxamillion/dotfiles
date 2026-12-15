@@ -2213,7 +2213,9 @@ fn_local_install_gufo() {
     #
     # Environment variables honored (at install time and by the wrapper):
     #   GUFO_IMAGE        - image reference (default: ghcr.io/gufo-org/toolboxes/gufo-runtime:latest)
-    #   GUFO_MODELS_DIR   - host directory mounted at /models:ro (default: ${HOME}/models)
+    #   GUFO_MODELS_DIR   - host directory mounted at /models (read-write) and used inside
+    #                       the container as GUFO_MODELS_DIR, so 'gufo model install'
+    #                       persists across runs (default: ${HOME}/models)
     #   GUFO_SKIP_KERNEL_ARGS=1 - do not touch the kernel command line (BIOS UMA
     #                       memory at its 512 MiB minimum is still on you)
     #   GUFO_FORCE_INSTALL=1    - run even on a non-Strix-Halo machine
@@ -2410,7 +2412,8 @@ exec podman run --rm "${interactive_flags[@]}" \
     --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
     --group-add keep-groups --ulimit memlock=-1 \
     -p 8080:8080 \
-    -v "${GUFO_MODELS_DIR:-${HOME}/models}:/models:ro" \
+    -e GUFO_MODELS_DIR=/models \
+    -v "${GUFO_MODELS_DIR:-${HOME}/models}:/models" \
     -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
     "${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}" gufo "$@"
 EOF
