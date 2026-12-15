@@ -2199,6 +2199,235 @@ EOF
     fi
 }
 
+fn_local_install_gufo() {
+    # Gufo (https://gufo.blog/docs/0.42.0/install) is an inference engine for AMD
+    # Strix Halo. This implements the documented "Container" install method,
+    # including the documented host pre-requisites ("Prepare the host"). The
+    # container method is the only user-level, distro agnostic install method the
+    # docs offer; it installs a wrapper script at ${_LOCAL_BIN_DIR}/gufo
+    # implementing the documented `podman run` invocation.
+    #
+    # Hardware scope: AMD Ryzen AI MAX+ 395 and later (Strix Halo, gfx1151) ONLY.
+    # Other machines are detected and skipped before anything is touched; set
+    # GUFO_FORCE_INSTALL=1 to override the guard.
+    #
+    # Environment variables honored (at install time and by the wrapper):
+    #   GUFO_IMAGE        - image reference (default: ghcr.io/gufo-org/toolboxes/gufo-runtime:latest)
+    #   GUFO_MODELS_DIR   - host directory mounted at /models:ro (default: ${HOME}/models)
+    #   GUFO_SKIP_KERNEL_ARGS=1 - do not touch the kernel command line (BIOS UMA
+    #                       memory at its 512 MiB minimum is still on you)
+    #   GUFO_FORCE_INSTALL=1    - run even on a non-Strix-Halo machine
+    #
+    # `update` re-pulls the image and re-creates the wrapper. All steps are
+    # idempotent: re-running only re-applies what is missing or out of date.
+    local install_path="${_LOCAL_BIN_DIR}/gufo"
+    local image="${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}"
+    local models_dir="${GUFO_MODELS_DIR:-${HOME}/models}"
+    local current_user="${USER:-$(id -un)}"
+    local safe_user="${current_user//[^A-Za-z0-9_.-]/_}"
+    local reboot_recommended=false
+
+    # --- hardware guard: Strix Halo (Ryzen AI MAX+ 395 and later) only --------
+    local cpu_model
+    cpu_model="$(grep -m1 'model name' /proc/cpuinfo 2> /dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//' | tr '[:upper:]' '[:lower:]')"
+    if [[ "${GUFO_FORCE_INSTALL:-0}" != "1" && "${cpu_model}" != *"ryzen ai max"* ]]; then
+        printf "Skipping gufo install: targets AMD Ryzen AI MAX+ 395 and later (Strix Halo) only (detected CPU: %s)\n" "${cpu_model:-unknown}"
+        return 0
+    fi
+
+    # --- hard requirements (fail fast, before touching the host) -------------
+    if ! command -v podman > /dev/null 2>&1; then
+        fn_log_error "${FUNCNAME[0]}: podman is required to install gufo (container install)"
+        return 1
+    fi
+
+    # Rootless podman needs the crun runtime for --group-add keep-groups
+    local oci_runtime
+    oci_runtime="$(podman info --format '{{.Host.OCIRuntime.Name}}' 2> /dev/null)"
+    if [[ "${oci_runtime}" != "crun" ]]; then
+        fn_log_error "${FUNCNAME[0]}: rootless podman needs the crun runtime for --group-add keep-groups (detected: ${oci_runtime:-unknown}); e.g. 'sudo dnf install crun' or 'sudo apt install crun'"
+        return 1
+    fi
+
+    # Pre-reqs that need root: use sudo when not already root; skip them (but
+    # still do the user-level container install) if sudo is unavailable.
+    local -a elevate=()
+    if (( EUID != 0 )); then
+        if command -v sudo > /dev/null 2>&1; then
+            elevate=(sudo)
+        else
+            fn_log_error "${FUNCNAME[0]}: sudo not available; skipping host pre-requisites (groups, memlock limits, kernel args, NPU power)"
+        fi
+    fi
+
+    fn_mkdir_if_needed "${_LOCAL_BIN_DIR}"
+    fn_mkdir_if_needed "${models_dir}"
+
+    # --- pre-req 1: video and render groups (needs re-login) -----------------
+    if (( ${#elevate[@]} > 0 || EUID == 0 )); then
+        local group missing_groups=()
+        for group in video render; do
+            id -nG "${current_user}" 2> /dev/null | tr ' ' '\n' | grep -qx "${group}" || missing_groups+=("${group}")
+        done
+        if (( ${#missing_groups[@]} > 0 )); then
+            local missing_csv
+            missing_csv="$(IFS=,; printf '%s' "${missing_groups[*]}")"
+            printf "Adding %s to groups: %s...\n" "${current_user}" "${missing_csv}"
+            "${elevate[@]}" usermod -aG "${missing_csv}" "${current_user}" \
+                || fn_log_error "${FUNCNAME[0]}: failed to add ${current_user} to groups: ${missing_csv}"
+            reboot_recommended=true # a new login session is required for group membership
+        fi
+    fi
+
+    # --- pre-req 2: unlimited locked memory via limits.d (needs re-login) ----
+    if (( ${#elevate[@]} > 0 || EUID == 0 )); then
+        local limits_target="/etc/security/limits.d/90-gufo-${safe_user}.conf"
+        local limits_tmp
+        limits_tmp="$(mktemp)" || return 1
+        cat > "${limits_tmp}" << EOF
+# Managed by bootstrap-lib.sh fn_local_install_gufo
+${current_user} soft memlock unlimited
+${current_user} hard memlock unlimited
+EOF
+        if [[ -r "${limits_target}" ]] && cmp -s "${limits_tmp}" "${limits_target}"; then
+            printf "memlock limits already configured: %s\n" "${limits_target}"
+        else
+            printf "Configuring unlimited memlock for %s in %s...\n" "${current_user}" "${limits_target}"
+            "${elevate[@]}" install -o root -g root -m 0644 "${limits_tmp}" "${limits_target}" \
+                || fn_log_error "${FUNCNAME[0]}: failed to install ${limits_target}"
+            reboot_recommended=true # a new login session is required for the limit to apply
+        fi
+        rm -f "${limits_tmp}"
+    fi
+
+    # --- pre-req 3: kernel args for GTT sizing (needs reboot) -----------------
+    # The GPU shares system RAM; give it all of MemTotal except 4 GiB.
+    local gtt_size
+    gtt_size="$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 - 4096 ))"
+    local kernel_args="amdgpu.gttsize=${gtt_size} ttm.pages_limit=$(( gtt_size * 256 ))"
+    if [[ "${GUFO_SKIP_KERNEL_ARGS:-0}" == "1" ]]; then
+        printf "Skipping kernel args (GUFO_SKIP_KERNEL_ARGS=1); wanted: %s\n" "${kernel_args}"
+    elif (( gtt_size <= 0 )); then
+        fn_log_error "${FUNCNAME[0]}: computed GTT size is not positive (${gtt_size}); MemTotal too small, skipping kernel args"
+    elif (( ${#elevate[@]} > 0 || EUID == 0 )) && command -v grubby > /dev/null 2>&1; then
+        if grubby --info=ALL 2> /dev/null | grep -q 'amdgpu.gttsize'; then
+            printf "amdgpu.gttsize already on the kernel command line; leaving it unchanged\n"
+        else
+            printf "Adding kernel args via grubby: %s...\n" "${kernel_args}"
+            "${elevate[@]}" grubby --update-kernel=ALL --args="${kernel_args}" \
+                && reboot_recommended=true \
+                || fn_log_error "${FUNCNAME[0]}: failed to add kernel args via grubby; add manually: ${kernel_args}"
+        fi
+    else
+        printf "Add these kernel parameters to the boot command line (then reboot):\n  %s\n" "${kernel_args}"
+        printf "(e.g. grubby --update-kernel=ALL --args='%s'; on NixOS set boot.kernelParams accordingly)\n" "${kernel_args}"
+    fi
+
+    # --- pre-req 4: keep the NPU out of runtime suspend (resets at boot) -----
+    local npu_power_control="/sys/class/accel/accel0/device/power/control"
+    if [[ -e "${npu_power_control}" ]]; then
+        if [[ "$(cat "${npu_power_control}" 2> /dev/null)" == "on" ]]; then
+            printf "NPU runtime suspend already disabled (%s)\n" "${npu_power_control}"
+        elif (( ${#elevate[@]} > 0 || EUID == 0 )); then
+            printf "Disabling NPU runtime suspend (echo on > %s)...\n" "${npu_power_control}"
+            echo on | "${elevate[@]}" tee "${npu_power_control}" > /dev/null \
+                || fn_log_error "${FUNCNAME[0]}: failed to write 'on' to ${npu_power_control}"
+            printf "NOTE: NPU power/control resets at boot; re-apply after each boot if you use --npu\n"
+        fi
+    else
+        printf "NOTE: %s not present (no XDNA NPU or amdxdna driver); skipping NPU power setting\n" "${npu_power_control}"
+    fi
+
+    # --- best-effort host checks (warnings only) -------------------------------
+    local kernel_version
+    kernel_version="$(uname -r)"
+    kernel_version="${kernel_version%%-*}"
+    if [[ "$(printf '6.18.4\n%s\n' "${kernel_version}" | sort -V | head -1)" != "6.18.4" ]]; then
+        printf "WARNING: Linux 6.18.4 or newer is recommended (as of Nov 2026); running %s\n" "$(uname -r)" >&2
+    fi
+    if command -v rpm > /dev/null 2>&1; then
+        local firmware_version
+        firmware_version="$(rpm -q --qf '%{VERSION}' linux-firmware 2> /dev/null)"
+        if [[ "${firmware_version}" =~ ^[0-9]+$ ]] && (( 10#${firmware_version} < 20260110 )); then
+            printf "WARNING: linux-firmware 20260110 or newer is recommended (as of Nov 2026); installed %s\n" "${firmware_version}" >&2
+        fi
+    fi
+    local render_node=(/dev/dri/renderD*)
+    if [[ ! -e /dev/kfd || ! -e "${render_node[0]}" ]]; then
+        printf "WARNING: /dev/kfd or /dev/dri/renderD* not present; gufo requires an AMD Ryzen AI MAX+ 395 or later (Strix Halo, gfx1151)\n" >&2
+    fi
+    if [[ ! -e /dev/accel/accel0 ]]; then
+        printf "WARNING: /dev/accel/accel0 not present (XDNA NPU, kernel amdxdna driver); gufo runs on the GPU without it\n" >&2
+    fi
+    local card vram_bytes expected_gtt actual_gtt
+    expected_gtt="$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024 - 4096 * 1024 * 1024 ))"
+    for card in /sys/class/drm/card*/device; do
+        [[ -r "${card}/mem_info_vram_total" ]] || continue
+        vram_bytes="$(cat "${card}/mem_info_vram_total")"
+        if [[ "${vram_bytes}" != "536870912" ]]; then
+            printf "WARNING: %s/mem_info_vram_total is %s bytes, expected 536870912 (512 MiB); set the BIOS UMA/iGPU memory to its minimum\n" "${card}" "${vram_bytes}" >&2
+        fi
+        if [[ -r "${card}/mem_info_gtt_total" ]]; then
+            actual_gtt="$(cat "${card}/mem_info_gtt_total")"
+            if (( actual_gtt < expected_gtt - 1073741824 )); then # more than 1 GiB below MemTotal - 4 GiB
+                printf "WARNING: %s/mem_info_gtt_total is %s bytes; expected about %s bytes (MemTotal minus 4 GiB); check the kernel args and reboot\n" "${card}" "${actual_gtt}" "${expected_gtt}" >&2
+            fi
+        fi
+    done
+    local memlock_limit
+    memlock_limit="$(ulimit -l)"
+    if [[ "${memlock_limit}" != "unlimited" ]]; then
+        printf "WARNING: locked memory limit is '%s'; start a new login session so 'memlock unlimited' from /etc/security/limits.d applies (check with 'ulimit -l')\n" "${memlock_limit}" >&2
+    fi
+    # On Fedora and other SELinux hosts, ROCm can report a misleading "Memory
+    # critical" error when SELinux blocks /dev/kfd. Deliberately not toggled
+    # here: container_use_devices lets every container use passed devices.
+    if command -v getenforce > /dev/null 2>&1 && [[ "$(getenforce 2> /dev/null)" != "Disabled" ]]; then
+        printf "NOTE: if gufo reports 'Memory critical' on this SELinux host, check for denials: sudo ausearch -m avc -ts recent | grep -E '/dev/kfd|hsa_device_t'\n"
+        printf "      Podman's documented fix is 'sudo setsebool -P container_use_devices true' (lets every container use passed devices; review that scope first)\n"
+    fi
+
+    # --- container image + wrapper (user-level) ---------------------------------
+    if [[ ${1:-} == "update" ]]; then
+        printf "Updating gufo (%s)...\n" "${image}"
+        # drop the wrapper so the install path below re-pulls the image and re-creates it
+        rm -f "${install_path}"
+    fi
+
+    if [[ ! -f ${install_path} ]]; then
+        printf "Installing gufo...\n"
+        podman pull "${image}" || { fn_log_error "${FUNCNAME[0]}: failed to pull ${image}"; return 1; }
+        cat > "${install_path}" << 'EOF'
+#!/bin/bash
+# Wrapper for the Gufo container runtime (managed by bootstrap-lib.sh fn_local_install_gufo)
+# Docs: https://gufo.blog/docs/0.42.0/install
+interactive_flags=()
+if [[ -t 0 && -t 1 ]]; then
+    interactive_flags=(-it)
+fi
+exec podman run --rm "${interactive_flags[@]}" \
+    --userns=keep-id:uid=1000,gid=1000 \
+    --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
+    --group-add keep-groups --ulimit memlock=-1 \
+    -p 8080:8080 \
+    -v "${GUFO_MODELS_DIR:-${HOME}/models}:/models:ro" \
+    -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
+    "${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}" gufo "$@"
+EOF
+        chmod +x "${install_path}"
+    fi
+
+    if [[ ! -f ${install_path} ]]; then
+        fn_log_error "${FUNCNAME[0]}: failed to install ${install_path}"
+    fi
+
+    if [[ "${reboot_recommended}" == "true" ]]; then
+        printf "NOTE: log out and back in (and reboot if kernel args changed), then run 'gufo diagnose' to verify the setup\n"
+    else
+        printf "Done. Run 'gufo diagnose' to verify the setup\n"
+    fi
+}
+
 fn_local_install_charm() {
     if [[ "${1:-}" == "soft-serve" ]]; then
         # special case because soft-serve binary is called "soft"
