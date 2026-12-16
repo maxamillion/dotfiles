@@ -2390,16 +2390,12 @@ EOF
     fi
 
     # --- container image + wrapper (user-level) ---------------------------------
-    if [[ ${1:-} == "update" ]]; then
-        printf "Updating gufo (%s)...\n" "${image}"
-        # drop the wrapper so the install path below re-pulls the image and re-creates it
-        rm -f "${install_path}"
-    fi
-
-    if [[ ! -f ${install_path} ]]; then
-        printf "Installing gufo...\n"
-        podman pull "${image}" || { fn_log_error "${FUNCNAME[0]}: failed to pull ${image}"; return 1; }
-        cat > "${install_path}" << 'EOF'
+    # Render the wrapper from the current template on every run; if the installed
+    # wrapper is missing or stale (e.g. after a template change), refresh it in
+    # place so a plain re-run is never silently left with an outdated wrapper.
+    local wrapper_tmp
+    wrapper_tmp="$(mktemp)" || return 1
+    cat > "${wrapper_tmp}" << 'EOF'
 #!/bin/bash
 # Wrapper for the Gufo container runtime (managed by bootstrap-lib.sh fn_local_install_gufo)
 # Docs: https://gufo.blog/docs/0.42.0/install
@@ -2417,7 +2413,26 @@ exec podman run --rm "${interactive_flags[@]}" \
     -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
     "${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}" gufo "$@"
 EOF
-        chmod +x "${install_path}"
+    chmod 0755 "${wrapper_tmp}"
+
+    # Image: pull on explicit update, or when the image is missing locally.
+    # Existence is not re-pulled when already present.
+    if [[ ${1:-} == "update" ]]; then
+        printf "Updating gufo (%s)...\n" "${image}"
+        podman pull "${image}" || { fn_log_error "${FUNCNAME[0]}: failed to pull ${image}"; rm -f "${wrapper_tmp}"; return 1; }
+    elif ! podman image exists "${image}" > /dev/null 2>&1; then
+        printf "Pulling gufo image (%s)...\n" "${image}"
+        podman pull "${image}" || { fn_log_error "${FUNCNAME[0]}: failed to pull ${image}"; rm -f "${wrapper_tmp}"; return 1; }
+    fi
+
+    if [[ ! -f ${install_path} ]]; then
+        printf "Installing gufo...\n"
+        mv -f "${wrapper_tmp}" "${install_path}"
+    elif ! cmp -s "${wrapper_tmp}" "${install_path}"; then
+        printf "Refreshing gufo wrapper to the current definition...\n"
+        mv -f "${wrapper_tmp}" "${install_path}"
+    else
+        rm -f "${wrapper_tmp}"
     fi
 
     if [[ ! -f ${install_path} ]]; then
