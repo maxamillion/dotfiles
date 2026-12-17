@@ -422,6 +422,26 @@ localgoose() {
   goose "$@"
 }
 
+gufogoose() {
+    GOOSE_PROVIDER="openai" \
+    OPENAI_HOST="http://127.0.0.1:8080" \
+    OPENAI_API_KEY="gufo" \
+    GOOSE_MODEL="inkling-2-mini" \
+    GOOSE_MAX_TOKENS="65536" \
+    GOOSE_CONTEXT_LIMIT="1048576" \
+    goose "$@"
+}
+
+gufoserveinkling2() {
+    gufo serve \
+        --host "0.0.0.0" \
+        --port "8080" \
+        --cache-ram-reserve-bytes "8589934592" \
+        --model "inkling-2-mini" \
+        --mmproj "/gufo-models/inkling-2-mini/mmproj-BF16.gguf" \
+        --dflash-model "/gufo-models/inkling-2-mini/Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+}
+
 personalolgoose() {
     GOOSE_PROVIDER="openai" \
     OPENAI_API_KEY="${OPENAI_API_KEY}" \
