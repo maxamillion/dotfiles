@@ -2213,9 +2213,14 @@ fn_local_install_gufo() {
     #
     # Environment variables honored (at install time and by the wrapper):
     #   GUFO_IMAGE        - image reference (default: ghcr.io/gufo-org/toolboxes/gufo-runtime:latest)
-    #   GUFO_MODELS_DIR   - host directory mounted at /models (read-write) and used inside
-    #                       the container as GUFO_MODELS_DIR, so 'gufo model install'
-    #                       persists across runs (default: ${HOME}/models)
+    #   GUFO_IMAGE        - image reference (default: ghcr.io/gufo-org/toolboxes/gufo-runtime:latest)
+    #   GUFO_MODELS_DIR exists only inside the container: Gufo-managed models live in
+    #                       the rootless 'gufo-models' named podman volume mounted at
+    #                       /gufo-models. Bind mounts are deliberately not used: rootless
+    #                       keep-id bind mounts are not reliably accessible across
+    #                       kernels/filesystems (observed Permission denied for reads too).
+    #                       To use weights you downloaded yourself, copy them into the
+    #                       gufo-models volume (podman volume inspect gufo-models).
     #   GUFO_SKIP_KERNEL_ARGS=1 - do not touch the kernel command line (BIOS UMA
     #                       memory at its 512 MiB minimum is still on you)
     #   GUFO_FORCE_INSTALL=1    - run even on a non-Strix-Halo machine
@@ -2224,7 +2229,6 @@ fn_local_install_gufo() {
     # idempotent: re-running only re-applies what is missing or out of date.
     local install_path="${_LOCAL_BIN_DIR}/gufo"
     local image="${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}"
-    local models_dir="${GUFO_MODELS_DIR:-${HOME}/models}"
     local current_user="${USER:-$(id -un)}"
     local safe_user="${current_user//[^A-Za-z0-9_.-]/_}"
     local reboot_recommended=false
@@ -2263,7 +2267,6 @@ fn_local_install_gufo() {
     fi
 
     fn_mkdir_if_needed "${_LOCAL_BIN_DIR}"
-    fn_mkdir_if_needed "${models_dir}"
 
     # --- pre-req 1: video and render groups (needs re-login) -----------------
     if (( ${#elevate[@]} > 0 || EUID == 0 )); then
@@ -2399,6 +2402,7 @@ EOF
 #!/bin/bash
 # Wrapper for the Gufo container runtime (managed by bootstrap-lib.sh fn_local_install_gufo)
 # Docs: https://gufo.blog/docs/0.42.0/install
+# Gufo-managed models persist in the named volume 'gufo-models' mounted at /gufo-models.
 interactive_flags=()
 if [[ -t 0 && -t 1 ]]; then
     interactive_flags=(-it)
@@ -2408,8 +2412,8 @@ exec podman run --rm "${interactive_flags[@]}" \
     --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
     --group-add keep-groups --ulimit memlock=-1 \
     -p 8080:8080 \
-    -e GUFO_MODELS_DIR=/models \
-    -v "${GUFO_MODELS_DIR:-${HOME}/models}:/models" \
+    -e GUFO_MODELS_DIR=/gufo-models \
+    -v gufo-models:/gufo-models \
     -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
     "${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:latest}" gufo "$@"
 EOF
