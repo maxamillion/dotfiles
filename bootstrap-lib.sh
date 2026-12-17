@@ -2384,12 +2384,33 @@ EOF
     if [[ "${memlock_limit}" != "unlimited" ]]; then
         printf "WARNING: locked memory limit is '%s'; start a new login session so 'memlock unlimited' from /etc/security/limits.d applies (check with 'ulimit -l')\n" "${memlock_limit}" >&2
     fi
-    # On Fedora and other SELinux hosts, ROCm can report a misleading "Memory
-    # critical" error when SELinux blocks /dev/kfd. Deliberately not toggled
-    # here: container_use_devices lets every container use passed devices.
+    # --- SELinux vs ROCm -------------------------------------------------------
+    # On Fedora and other SELinux hosts, rootless podman runs containers labeled
+    # container_t. open/read/write/ioctl/getattr/lock on the compute node are
+    # already allowed by policy, but 'map' (mmap) on hsa_device_t (/dev/kfd) is
+    # only allowed under the 'container_use_devices' boolean
+    # (dri_device_t/map is covered by the default-on 'container_use_dri_devices').
+    # ROCm cannot work without mmap on /dev/kfd, so HIP fails with a misleading
+    # "Memory critical error ... Reason: Memory in use."
+    #
+    # Upstream documents exactly this and prescribes a single host-wide fix:
+    #   https://gufo.blog/docs/0.42.0/troubleshooting  ("The GPU isn't found")
+    #
+    #   sudo ausearch -m avc -ts recent | grep -E '/dev/kfd|hsa_device_t'
+    #   sudo setsebool -P container_use_devices true
+    #
+    # That boolean lets EVERY container on the host use the devices passed to it;
+    # the upstream page itself says to review that scope before enabling it. It is
+    # deliberately NOT run from this function: it is a persistent, host-wide policy
+    # change for one workload, so enabling it is a system-administrator decision,
+    # not something the installer flips silently. To opt into it per machine, run
+    # the command above by hand after installing (or ask your admin). If a tighter
+    # grant is preferred, a minimal custom policy module allowing only
+    # 'container_domain hsa_device_t:chr_file map' is the alternative — also a
+    # host policy change, also left to the admin.
     if command -v getenforce > /dev/null 2>&1 && [[ "$(getenforce 2> /dev/null)" != "Disabled" ]]; then
         printf "NOTE: if gufo reports 'Memory critical' on this SELinux host, check for denials: sudo ausearch -m avc -ts recent | grep -E '/dev/kfd|hsa_device_t'\n"
-        printf "      Podman's documented fix is 'sudo setsebool -P container_use_devices true' (lets every container use passed devices; review that scope first)\n"
+        printf "      Upstream's fix is 'sudo setsebool -P container_use_devices true' (host-wide: every container may use passed devices). See the comment in fn_local_install_gufo for details.\n"
     fi
 
     # --- container image + wrapper (user-level) ---------------------------------
